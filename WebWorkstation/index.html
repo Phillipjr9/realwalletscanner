@@ -3816,18 +3816,32 @@
                 params: [{ to: TRC20_USDT, data: '0x70a08231' + it.trxHexAddress.slice(2).toLowerCase().padStart(64, '0') }, 'latest']
               });
             });
-            const resp = await fetchJsonWithTimeout('https://api.trongrid.io/jsonrpc', {
-              method: 'POST',
-              headers: { 'Content-Type': 'application/json' },
-              body: JSON.stringify(batch)
-            }, 3500);
+            let resp = null;
+            for (const tronUrl of ['https://tron-rpc.publicnode.com/jsonrpc', 'https://tron.drpc.org/', 'https://api.trongrid.io/jsonrpc']) {
+              try {
+                const candidate = await fetchJsonWithTimeout(tronUrl, {
+                  method: 'POST',
+                  headers: { 'Content-Type': 'application/json' },
+                  body: JSON.stringify(batch)
+                }, 3500);
+                if (Array.isArray(candidate) && candidate.some(r => r && r.result !== undefined && !r.error)) {
+                  resp = candidate;
+                  break;
+                }
+              } catch (_) {}
+            }
+            if (!Array.isArray(resp)) return;
             rpcCalls++;
             checkedAddrs += trxItems.length * 2;
             anyChainSucceeded = true;
-            if (!Array.isArray(resp)) return;
-            const byId = new Map(resp.map(r => [r.id, r.result]));
+            const byId = new Map();
+            for (const r of resp) {
+              if (r && r.id != null && r.result !== undefined && !r.error) byId.set(r.id, r.result);
+            }
             trxItems.forEach((it, idx) => {
-              it._browserChainsAnswered = (it._browserChainsAnswered || 0) + 1;
+              if (byId.has(idx * 2 + 1) && byId.has(idx * 2 + 2)) {
+                it._browserChainsAnswered = (it._browserChainsAnswered || 0) + 1;
+              }
               const sunHex = byId.get(idx * 2 + 1);
               const usdtHex = byId.get(idx * 2 + 2);
               const sun = sunHex && sunHex !== '0x' ? BigInt(sunHex) : 0n;
@@ -4194,7 +4208,7 @@
           newSeenAdded = true;
         }
         pushStreamItems([item]);
-        if (!item.liveVerified && liveRpcQueue.length < 72) {
+        if (!item.liveVerified && !data.zeroWasteBloomActive && liveRpcQueue.length < 72) {
           liveRpcQueue.push(item);
         }
       }

@@ -378,10 +378,10 @@ let bloomGzipImport = { running: false, bytesIn: 0, linesParsed: 0, added: 0, st
 })();
 
 /* ── BTC balance providers: rotate + back off on 429 ──────────────────────
-   blockchain.info/multiaddr is the fast batch provider but rate-limits hard
-   (86% HTTP 429 against a 57M-address dump). On 429/timeout the call moves
-   to mempool.space / blockstream.info (esplora) and the failing provider
-   cools down exponentially instead of being hammered. */
+   blockchain.info/multiaddr is the fast batch provider but rate-limits hard.
+   On 429/timeout the call automatically falls back to blockcypher / mempool.space
+   / blockstream.info (esplora) within the same request, and failing providers
+   cool down exponentially instead of stalling the whole queue. */
 const btcBalanceProviders = [
   { id: 'blockchain.info', kind: 'multi' },
   { id: 'blockcypher.com', kind: 'blockcypher' },
@@ -392,12 +392,27 @@ const btcProviderState = {};
 function btcProviderStatus(id) {
   return btcProviderState[id] || (btcProviderState[id] = { cooldownUntil: 0, strikes: 0 });
 }
-function btcProviderPick() {
+function hasBatchBtcProviderFree() {
   const now = Date.now();
+  return (
+    btcProviderStatus('blockchain.info').cooldownUntil <= now ||
+    (Boolean(String(apiKeysConfig.blockCypherApiKey || '').trim()) && btcProviderStatus('blockcypher.com').cooldownUntil <= now)
+  );
+}
+function btcProviderOrder() {
+  const now = Date.now();
+  const ready = [];
+  const cooling = [];
   for (const p of btcBalanceProviders) {
-    if (btcProviderStatus(p.id).cooldownUntil <= now) return p;
+    const st = btcProviderStatus(p.id);
+    if (st.cooldownUntil <= now) ready.push(p);
+    else cooling.push({ p, until: st.cooldownUntil });
   }
-  return btcBalanceProviders[0]; // all cooling — try anyway rather than stall
+  cooling.sort((a, b) => a.until - b.until);
+  return [...ready, ...cooling.map(c => c.p)];
+}
+function btcProviderPick() {
+  return btcProviderOrder()[0];
 }
 function btcProviderPenalize(p) {
   const st = btcProviderStatus(p.id);
@@ -406,61 +421,212 @@ function btcProviderPenalize(p) {
 }
 function btcProviderReward(p) {
   btcProviderStatus(p.id).strikes = 0;
+  btcProviderStatus(p.id).cooldownUntil = 0;
 }
 
-/** Batch BTC balance lookup with provider rotation. Resolves to rows shaped
- *  like blockchain.info multiaddr ({address, final_balance, total_received, n_tx}).
- *  ONLY complete results are returned: a provider that cannot cover every
- *  requested address throws, so unchecked addresses are retried later and can
- *  never be silently finalized as empty. */
-async function btcFetchBalances(addrs) {
-  const p = btcProviderPick();
-  try {
-    if (p.kind === 'multi') {
-      const data = await httpsJsonRequest(`https://blockchain.info/multiaddr?active=${encodeURIComponent(addrs.join('|'))}&n=0`, 'GET', null, 1800);
-      if (!data || !Array.isArray(data.addresses) || data.addresses.length < addrs.length) throw new Error('incomplete multiaddr payload');
-      btcProviderReward(p);
-      return data.addresses;
-    }
-    if (p.kind === 'blockcypher') {
-      const data = await httpsJsonRequest(`https://api.blockcypher.com/v1/btc/main/addrs/${encodeURIComponent(addrs.join(';'))}/balance`, 'GET', null, 1800);
-      const raw = Array.isArray(data) ? data
-        : (data && Array.isArray(data.addresses) ? data.addresses
-        : (data && data.address ? [data] : null));
-      if (!raw || raw.length < addrs.length) throw new Error('incomplete blockcypher payload');
-      btcProviderReward(p);
-      return raw.map(r => ({
-        address: r.address,
-        final_balance: Number(r.balance != null ? r.balance : (r.final_balance || 0)),
-        total_received: Number(r.total_received || 0),
-        n_tx: Number(r.n_tx || 0)
+async function btcFetchWithEsploraHosts(addrs, preferredHostId = null) {
+  const esploraHosts = ['mempool.space', 'blockstream.info'];
+  const now = Date.now();
+  const ordered = esploraHosts.slice().sort((a, b) => {
+    if (a === preferredHostId) return -1;
+    if (b === preferredHostId) return 1;
+    return (btcProviderStatus(a).cooldownUntil || 0) - (btcProviderStatus(b).cooldownUntil || 0);
+  });
+  const activeHosts = ordered.filter(h => btcProviderStatus(h).cooldownUntil <= now);
+  const pool = activeHosts.length > 0 ? activeHosts : ordered;
+
+  // Chunk into <=10-address parallel bursts distributed across available Esplora hosts
+  // so 20-30 addresses complete without overwhelming either host or failing on batch size.
+  const chunks = [];
+  for (let i = 0; i < addrs.length; i += 10) chunks.push(addrs.slice(i, i + 10));
+
+  const allRows = [];
+  for (let ci = 0; ci < chunks.length; ci++) {
+    const chunk = chunks[ci];
+    const hostId = pool[ci % pool.length];
+    const pObj = btcBalanceProviders.find(x => x.id === hostId) || { id: hostId, kind: 'esplora' };
+    try {
+      const rows = await Promise.all(chunk.map(async (a) => {
+        const d = await httpsJsonRequest(`https://${hostId}/api/address/${encodeURIComponent(a)}`, 'GET', null, 2000);
+        const chain = (d && d.chain_stats) || {};
+        const mem = (d && d.mempool_stats) || {};
+        const funded = Number(chain.funded_txo_sum || 0) + Number(mem.funded_txo_sum || 0);
+        const spent = Number(chain.spent_txo_sum || 0) + Number(mem.spent_txo_sum || 0);
+        return {
+          address: a,
+          final_balance: Math.max(0, funded - spent),
+          total_received: Number(chain.funded_txo_sum || 0),
+          n_tx: Number(chain.tx_count || 0)
+        };
       }));
+      btcProviderReward(pObj);
+      allRows.push(...rows);
+    } catch (err) {
+      btcProviderPenalize(pObj);
+      // Try alternate Esplora host once for this chunk before failing
+      const altId = ordered.find(h => h !== hostId);
+      if (!altId) throw err;
+      const altObj = btcBalanceProviders.find(x => x.id === altId) || { id: altId, kind: 'esplora' };
+      try {
+        const rows = await Promise.all(chunk.map(async (a) => {
+          const d = await httpsJsonRequest(`https://${altId}/api/address/${encodeURIComponent(a)}`, 'GET', null, 2000);
+          const chain = (d && d.chain_stats) || {};
+          const mem = (d && d.mempool_stats) || {};
+          const funded = Number(chain.funded_txo_sum || 0) + Number(mem.funded_txo_sum || 0);
+          const spent = Number(chain.spent_txo_sum || 0) + Number(mem.spent_txo_sum || 0);
+          return {
+            address: a,
+            final_balance: Math.max(0, funded - spent),
+            total_received: Number(chain.funded_txo_sum || 0),
+            n_tx: Number(chain.tx_count || 0)
+          };
+        }));
+        btcProviderReward(altObj);
+        allRows.push(...rows);
+      } catch (altErr) {
+        btcProviderPenalize(altObj);
+        throw altErr;
+      }
     }
-    // esplora fallbacks are per-address: only for small batches, checked in
-    // parallel. A big batch must DEFER (throw) rather than crawl at 25
-    // sequential requests — a crawl starves the whole verify pump.
-    if (addrs.length > 12) throw new Error('deferred: only per-address providers free and batch too large');
-    const rows = await Promise.all(addrs.map(async (a) => {
-      const d = await httpsJsonRequest(`https://${p.id}/api/address/${encodeURIComponent(a)}`, 'GET', null, 1800);
-      const chain = (d && d.chain_stats) || {};
-      const mem = (d && d.mempool_stats) || {};
-      const funded = Number(chain.funded_txo_sum || 0) + Number(mem.funded_txo_sum || 0);
-      const spent = Number(chain.spent_txo_sum || 0) + Number(mem.spent_txo_sum || 0);
-      return {
-        address: a,
-        final_balance: Math.max(0, funded - spent),
-        total_received: Number(chain.funded_txo_sum || 0),
-        n_tx: Number(chain.tx_count || 0)
-      };
-    }));
-    if (rows.length < addrs.length) throw new Error('incomplete esplora payload');
-    btcProviderReward(p);
-    return rows;
-  } catch (e) {
-    // "deferred" is our own pacing decision, not the provider failing.
-    if (!String(e && e.message || '').startsWith('deferred:')) btcProviderPenalize(p);
-    throw e;
   }
+  return allRows;
+}
+
+/** Batch BTC balance lookup with automatic in-call fallback across providers.
+ *  ONLY complete results are returned: every requested address must be answered
+ *  or an error is thrown so unchecked addresses are retried later. */
+async function btcFetchBalances(addrs) {
+  if (!Array.isArray(addrs) || addrs.length === 0) return [];
+  const candidates = btcProviderOrder();
+  let lastErr = null;
+  let esploraTried = false;
+
+  for (const p of candidates) {
+    try {
+      if (p.kind === 'multi') {
+        const rows = [];
+        for (let i = 0; i < addrs.length; i += 50) {
+          const slice = addrs.slice(i, i + 50);
+          const data = await httpsJsonRequest(`https://blockchain.info/multiaddr?active=${encodeURIComponent(slice.join('|'))}&n=0`, 'GET', null, 2200);
+          if (!data || !Array.isArray(data.addresses) || data.addresses.length < slice.length) throw new Error('incomplete multiaddr payload');
+          rows.push(...data.addresses);
+        }
+        btcProviderReward(p);
+        return rows;
+      }
+      if (p.kind === 'blockcypher') {
+        const bcKey = String(apiKeysConfig.blockCypherApiKey || '').trim();
+        const chunkCap = bcKey ? 50 : 12;
+        if (!bcKey && addrs.length > 24) continue; // avoid burning unauthenticated BlockCypher limit on big batches
+        const tokenQ = bcKey ? `?token=${encodeURIComponent(bcKey)}` : '';
+        const rows = [];
+        for (let i = 0; i < addrs.length; i += chunkCap) {
+          const slice = addrs.slice(i, i + chunkCap);
+          const data = await httpsJsonRequest(`https://api.blockcypher.com/v1/btc/main/addrs/${encodeURIComponent(slice.join(';'))}/balance${tokenQ}`, 'GET', null, 2200);
+          const raw = Array.isArray(data) ? data
+            : (data && Array.isArray(data.addresses) ? data.addresses
+            : (data && data.address ? [data] : null));
+          if (!raw || raw.length < slice.length) throw new Error('incomplete blockcypher payload');
+          for (const r of raw) {
+            rows.push({
+              address: r.address,
+              final_balance: Number(r.balance != null ? r.balance : (r.final_balance || 0)),
+              total_received: Number(r.total_received || 0),
+              n_tx: Number(r.n_tx || 0)
+            });
+          }
+        }
+        btcProviderReward(p);
+        return rows;
+      }
+      if (p.kind === 'esplora') {
+        if (esploraTried) continue;
+        esploraTried = true;
+        return await btcFetchWithEsploraHosts(addrs, p.id);
+      }
+    } catch (e) {
+      lastErr = e;
+      if (p.kind !== 'esplora') btcProviderPenalize(p);
+    }
+  }
+  throw lastErr || new Error('All BTC providers failed');
+}
+
+/* ── TRON JSON-RPC providers: rotate + back off on 429 ─────────────────────
+   Keyless TronGrid enforces a strict 3 RPS limit with 5-second IP suspensions.
+   Prefer PublicNode & dRPC when no TRON-PRO-API-KEY is set, and cool down any
+   rate-limited endpoint exponentially so TRON never locks the verify pump. */
+const tronRpcProviders = [
+  { id: 'publicnode', url: 'https://tron-rpc.publicnode.com/jsonrpc', accountUrl: 'https://tron-rpc.publicnode.com/wallet/getaccount', needsKey: false },
+  { id: 'drpc', url: 'https://tron.drpc.org/', accountUrl: null, needsKey: false },
+  { id: 'trongrid', url: 'https://api.trongrid.io/jsonrpc', accountUrl: 'https://api.trongrid.io/wallet/getaccount', needsKey: true }
+];
+const tronProviderState = {};
+function tronProviderStatus(id) {
+  return tronProviderState[id] || (tronProviderState[id] = { cooldownUntil: 0, strikes: 0 });
+}
+function tronProviderOrder() {
+  const now = Date.now();
+  const hasKey = Boolean(String(apiKeysConfig.tronGridApiKey || '').trim());
+  const baseOrder = hasKey
+    ? [tronRpcProviders[2], tronRpcProviders[0], tronRpcProviders[1]]
+    : [tronRpcProviders[0], tronRpcProviders[1], tronRpcProviders[2]];
+  const ready = [];
+  const cooling = [];
+  for (const p of baseOrder) {
+    const st = tronProviderStatus(p.id);
+    if (st.cooldownUntil <= now) ready.push(p);
+    else cooling.push({ p, until: st.cooldownUntil });
+  }
+  cooling.sort((a, b) => a.until - b.until);
+  return [...ready, ...cooling.map(c => c.p)];
+}
+function tronProviderPenalize(p) {
+  const st = tronProviderStatus(p.id);
+  st.strikes = Math.min(6, st.strikes + 1);
+  // 12s minimum cooldown clears TronGrid's 5s suspension cleanly
+  st.cooldownUntil = Date.now() + Math.min(480000, 12000 * Math.pow(2, st.strikes - 1));
+}
+function tronProviderReward(p) {
+  const st = tronProviderStatus(p.id);
+  st.strikes = 0;
+  st.cooldownUntil = 0;
+}
+
+async function tronFetchBatch(trxBatch) {
+  if (!Array.isArray(trxBatch) || trxBatch.length === 0) return { rows: [], provider: tronRpcProviders[0] };
+  const chunks = [];
+  for (let i = 0; i < trxBatch.length; i += 16) chunks.push(trxBatch.slice(i, i + 16));
+  const combined = [];
+  let usedProvider = tronRpcProviders[0];
+
+  for (const chunk of chunks) {
+    const candidates = tronProviderOrder();
+    let chunkDone = false;
+    let lastErr = null;
+    for (const p of candidates) {
+      const headers = p.id === 'trongrid' ? tronGridHeaders() : null;
+      try {
+        const respArr = await httpsJsonRequest(p.url, 'POST', chunk, 2200, headers);
+        if (!Array.isArray(respArr) || respArr.length === 0 || respArr.every(r => !r || (r.error && r.result === undefined))) {
+          const errMsg = (Array.isArray(respArr) && respArr[0] && respArr[0].error && respArr[0].error.message) ||
+            (respArr && respArr.error && respArr.error.message) ||
+            'Invalid TRON JSON-RPC response';
+          throw new Error(errMsg);
+        }
+        tronProviderReward(p);
+        combined.push(...respArr);
+        usedProvider = p;
+        chunkDone = true;
+        break;
+      } catch (e) {
+        lastErr = e;
+        tronProviderPenalize(p);
+      }
+    }
+    if (!chunkDone) throw lastErr || new Error('All TRON RPC providers failed');
+  }
+  return { rows: combined, provider: usedProvider };
 }
 
 function bloomFnv1aHashes(str) {
@@ -674,7 +840,11 @@ function trimMemoryCaches() {
   if (pendingVerificationSeen.size > 100000) {
     freed += pendingVerificationSeen.size;
     pendingVerificationSeen.clear();
-    for (const lead of pendingVerificationLeads) pendingVerificationSeen.add(lead.key);
+    for (const lead of pendingVerificationLeads) if (lead && lead.key) pendingVerificationSeen.add(lead.key);
+    for (const qItem of pendingVerificationQueue) {
+      const k = verificationKey(qItem);
+      if (k) pendingVerificationSeen.add(k);
+    }
   }
   if (sentWalletAlertDedupe.size > 20000) { freed += sentWalletAlertDedupe.size; sentWalletAlertDedupe.clear(); }
   if (workerReadyQueue.length > 420) {
@@ -2014,8 +2184,9 @@ function saveEverHeldWalletToVault(item) {
  * and it never appears in the live stream.
  */
 const PENDING_VERIFICATION_FILE = path.join(PERSISTENT_STATE_DIR, 'PENDING_VERIFICATION.json');
-const VERIFY_BATCH_SIZE = 24;
-const VERIFY_PUMP_INTERVAL_MS = 900;
+const VERIFY_BATCH_SIZE = 6;
+const VERIFY_ESPLORA_BATCH_SIZE = 4;
+const VERIFY_PUMP_INTERVAL_MS = 1000;
 const VERIFY_QUEUE_LIMIT = 2500;
 // The durable backlog must comfortably exceed a large Bloom import (the user's
 // dump produced ~9,000 leads); 5,000 truncated real work without saying so.
@@ -2195,11 +2366,13 @@ function verificationEtaSeconds() {
 function requeueLead(lead, attempts) {
   const snapshot = { ...(lead.key ? lead : snapshotPendingLead(lead)), attempts };
   if (attempts >= VERIFY_MAX_ATTEMPTS) {
+    if (snapshot.key) pendingVerificationSeen.delete(snapshot.key);
     deferredVerificationLeads.push(snapshot);
     if (deferredVerificationLeads.length > VERIFY_DEFERRED_LIMIT) deferredVerificationLeads.shift();
     verificationStats.deferred++;
     return;
   }
+  if (snapshot.key) pendingVerificationSeen.add(snapshot.key);
   pendingVerificationLeads.push(snapshot);
   if (pendingVerificationLeads.length > VERIFY_LEADS_FILE_LIMIT) {
     const dropped = pendingVerificationLeads.shift();
@@ -2239,13 +2412,15 @@ async function runVerificationPump() {
   // Deliberately NOT gated on serverDaemonActive: a queued lead is unfinished
   // work, and stopping the scanner must not freeze results indefinitely.
 
+  const targetBatchSize = hasBatchBtcProviderFree() ? VERIFY_BATCH_SIZE : VERIFY_ESPLORA_BATCH_SIZE;
+
   if (pendingVerificationQueue.length === 0) {
     if (pendingVerificationLeads.length > 0) {
       // Take from the FRONT and put failures back at the BACK: a lead that no
       // chain can answer must not block the rest of the backlog forever.
-      const resume = pendingVerificationLeads.splice(0, VERIFY_BATCH_SIZE);
+      const resume = pendingVerificationLeads.splice(0, targetBatchSize);
       for (const lead of resume) {
-        pendingVerificationSeen.delete(lead.key);
+        if (lead && lead.key) pendingVerificationSeen.add(lead.key);
         pendingVerificationQueue.push({ ...lead, verification: 'pending', bloomOnly: true });
       }
       if (resume.length > 0) scheduleVerificationPump(200);
@@ -2256,7 +2431,7 @@ async function runVerificationPump() {
 
   verificationBusy = true;
   const startedAt = Date.now();
-  const batch = pendingVerificationQueue.splice(0, VERIFY_BATCH_SIZE);
+  const batch = pendingVerificationQueue.splice(0, targetBatchSize);
   verificationStats.batches++;
   verificationStats.lastRunAt = new Date().toISOString();
   try {
@@ -2299,7 +2474,6 @@ async function runVerificationPump() {
       } else {
         verificationStats.unanswered++;
         bumpFamily(it.vectorKey, 'unanswered');
-        pendingVerificationSeen.delete(key);
         const previousAttempts = Number(it.attempts || 0);
         // A PARTIAL answer (some chains replied, others failed — typically BTC
         // 429s) is not this lead's fault either: its unchecked chains may still
@@ -2756,7 +2930,9 @@ function diagClear(key) { diagIncidentMap.delete(key); }
 
 function diagFmtAgo(ts) {
   if (!ts) return 'never';
-  const sec = Math.max(0, Math.round((Date.now() - ts) / 1000));
+  const ms = typeof ts === 'number' ? ts : Date.parse(ts);
+  if (!Number.isFinite(ms) || ms <= 0) return 'never';
+  const sec = Math.max(0, Math.round((Date.now() - ms) / 1000));
   if (sec < 60) return `${sec}s ago`;
   if (sec < 3600) return `${Math.round(sec / 60)}m ago`;
   if (sec < 86400) return `${(sec / 3600).toFixed(1)}h ago`;
@@ -3782,26 +3958,26 @@ async function verifyBatchLiveOnServer(items, enabledChains = ['BTC', 'ETH', 'US
 
     // 1. BTC Batch Check (Legacy Compressed 1... + Legacy Uncompressed 2013 1... + Nested 3... + SegWit bc1q... + Taproot bc1p...)
     if (chainSet.has('BTC')) {
+      const maxBtcAddrs = hasBatchBtcProviderFree() ? 50 : 20;
       const btcMap = new Map();
+      const btcItemsCovered = new Set();
       for (const it of items) {
-        for (const a of [it.btcLegacy, it.btcLegacyUncompressed, it.btcNestedSegwit, it.btcSegwit, it.btcTaproot]) {
-          if (a) btcMap.set(a, it);
-        }
+        const addrs = [it.btcLegacy, it.btcLegacyUncompressed, it.btcNestedSegwit, it.btcSegwit, it.btcTaproot].filter(Boolean);
+        if (addrs.length === 0) continue;
+        // Whole wallets only: never slice a wallet's 5 BTC addresses in half.
+        if (btcItemsCovered.size > 0 && (btcMap.size + addrs.length) > maxBtcAddrs) break;
+        for (const a of addrs) btcMap.set(a, it);
+        btcItemsCovered.add(it);
       }
-      const allBtc = Array.from(btcMap.keys()).slice(0, 100);
+      const allBtc = Array.from(btcMap.keys());
       if (allBtc.length > 0) {
-        // Only items whose addresses actually made it into the request were
-        // "asked" — anything else must be retried, never finalized.
-        const coveredBtcAddrs = new Set(allBtc);
-        const btcItemsCovered = new Set();
-        for (const [a, it] of btcMap) if (coveredBtcAddrs.has(a)) btcItemsCovered.add(it);
         for (const it of btcItemsCovered) it.rpcChainsAsked = (it.rpcChainsAsked || 0) + 1;
         tasks.push(
           diagTrackTask('BTC', btcFetchBalances(allBtc))
             .then(rows => {
               liveRpcRequestsSent++;
               liveRpcAddressesChecked += allBtc.length;
-              if (Array.isArray(rows) && rows.length > 0) {
+              if (Array.isArray(rows) && rows.length >= allBtc.length) {
                 for (const it of btcItemsCovered) it.rpcChainsAnswered = (it.rpcChainsAnswered || 0) + 1;
                 for (const row of rows) {
                   const owner = btcMap.get(row.address);
@@ -3948,13 +4124,18 @@ async function verifyBatchLiveOnServer(items, enabledChains = ['BTC', 'ETH', 'US
           });
         });
         tasks.push(
-          diagTrackTask('TRX', httpsJsonRequest('https://api.trongrid.io/jsonrpc', 'POST', trxBatch, 1800, tronGridHeaders())).then(respArr => {
+          diagTrackTask('TRX', tronFetchBatch(trxBatch)).then(tronRes => {
             liveRpcRequestsSent++;
             liveRpcAddressesChecked += trxItems.length;
+            const respArr = tronRes && tronRes.rows;
+            const activeProvider = (tronRes && tronRes.provider) || tronRpcProviders[0];
             if (!Array.isArray(respArr)) return;
-            const byId = new Map(respArr.map(r => [r.id, r.result]));
+            const byId = new Map();
+            for (const r of respArr) {
+              if (r && r.id != null && r.result !== undefined && !r.error) byId.set(r.id, r.result);
+            }
             trxItems.forEach((it, idx) => {
-              if (byId.has(idx * 2 + 1) || byId.has(idx * 2 + 2)) it.rpcChainsAnswered = (it.rpcChainsAnswered || 0) + 1;
+              if (byId.has(idx * 2 + 1) && byId.has(idx * 2 + 2)) it.rpcChainsAnswered = (it.rpcChainsAnswered || 0) + 1;
               const sunHex = byId.get(idx * 2 + 1);
               const usdtHex = byId.get(idx * 2 + 2);
               const sun = sunHex && sunHex !== '0x' ? BigInt(sunHex) : 0n;
@@ -3980,8 +4161,17 @@ async function verifyBatchLiveOnServer(items, enabledChains = ['BTC', 'ETH', 'US
             // TRON accounts can require multiple signatures (owner/active
             // permissions). A multi-sig account is funded but not spendable
             // with this key alone.
+            const lockUrl = (activeProvider && activeProvider.accountUrl) || 'https://tron-rpc.publicnode.com/wallet/getaccount';
+            const lockHeaders = lockUrl.includes('trongrid.io') ? tronGridHeaders() : null;
             const lockChecks = trxLockChecks.slice(0, 8).map(it =>
-              httpsJsonRequest('https://api.trongrid.io/wallet/getaccount', 'POST', { address: it.trxAddress || it.trxHexAddress, visible: false }, 1800, tronGridHeaders())
+              httpsJsonRequest(lockUrl, 'POST', {
+                address: it.trxAddress || it.trxHexAddress,
+                visible: Boolean(it.trxAddress && String(it.trxAddress).startsWith('T'))
+              }, 1800, lockHeaders)
+                .catch(() => httpsJsonRequest('https://api.trongrid.io/wallet/getaccount', 'POST', {
+                  address: it.trxAddress || it.trxHexAddress,
+                  visible: Boolean(it.trxAddress && String(it.trxAddress).startsWith('T'))
+                }, 1800, tronGridHeaders()))
                 .then(acct => {
                   const perms = []
                     .concat((acct && acct.owner_permission) || [])
@@ -4006,7 +4196,7 @@ async function verifyBatchLiveOnServer(items, enabledChains = ['BTC', 'ETH', 'US
 
     // 4. XRP Ledger JSON-RPC Batch Check (https://xrplcluster.com)
     if (chainSet.has('XRP')) {
-      const xrpSample = items.filter(it => it.xrpAddress).slice(0, 6);
+      const xrpSample = items.filter(it => it.xrpAddress).slice(0, 8);
       for (const it of xrpSample) {
         it.rpcChainsAsked = (it.rpcChainsAsked || 0) + 1;
         tasks.push(
@@ -4344,7 +4534,7 @@ function getApiKeysStatusSummary() {
     { id: 'alchemyApiKey', name: 'Alchemy (ETH JSON-RPC)', chain: 'ETH/EVM', key: apiKeysConfig.alchemyApiKey, masked: mask(apiKeysConfig.alchemyApiKey), active: !!alchemyRpcUrl(apiKeysConfig.alchemyApiKey), used: !!alchemyRpcUrl(apiKeysConfig.alchemyApiKey), mode: 'Used for Ethereum RPC — paste the API key or the full https URL. Highest impact for EVM scanning.' },
     { id: 'tronGridApiKey', name: 'TronGrid (TRON / USDT-TRC20)', chain: 'TRX/USDT', key: apiKeysConfig.tronGridApiKey, masked: mask(apiKeysConfig.tronGridApiKey), active: !!apiKeysConfig.tronGridApiKey, used: !!apiKeysConfig.tronGridApiKey, mode: 'Used as the TRON-PRO-API-KEY header — raises the TRON rate limit.' },
     { id: 'etherscanApiKey', name: 'Etherscan V2', chain: 'ETH/USDT', key: apiKeysConfig.etherscanApiKey, masked: mask(apiKeysConfig.etherscanApiKey), active: !!apiKeysConfig.etherscanApiKey, used: false, mode: 'Stored only — not used yet. Ethereum verification runs through the keyless RPC above.' },
-    { id: 'blockCypherApiKey', name: 'BlockCypher', chain: 'BTC', key: apiKeysConfig.blockCypherApiKey, masked: mask(apiKeysConfig.blockCypherApiKey), active: !!apiKeysConfig.blockCypherApiKey, used: false, mode: 'Stored only — not used yet. BTC uses the keyless blockchain.info multiaddr API.' },
+    { id: 'blockCypherApiKey', name: 'BlockCypher', chain: 'BTC', key: apiKeysConfig.blockCypherApiKey, masked: mask(apiKeysConfig.blockCypherApiKey), active: !!apiKeysConfig.blockCypherApiKey, used: !!apiKeysConfig.blockCypherApiKey, mode: 'Used as the ?token= query parameter on BlockCypher BTC balance lookups when rotating BTC providers.' },
     { id: 'quickNodeApiKey', name: 'QuickNode (Solana)', chain: 'SOL', key: apiKeysConfig.quickNodeApiKey, masked: mask(apiKeysConfig.quickNodeApiKey), active: !!apiKeysConfig.quickNodeApiKey, used: false, mode: 'Stored only — not used yet. Solana uses the keyless public RPC.' },
     { id: 'polygonscanApiKey', name: 'Polygonscan', chain: 'MATIC', key: apiKeysConfig.polygonscanApiKey, masked: mask(apiKeysConfig.polygonscanApiKey), active: !!apiKeysConfig.polygonscanApiKey, used: false, mode: 'Stored only — not used yet. Polygon uses the keyless public RPC.' },
     { id: 'bscscanApiKey', name: 'BscScan', chain: 'BNB', key: apiKeysConfig.bscscanApiKey, masked: mask(apiKeysConfig.bscscanApiKey), active: !!apiKeysConfig.bscscanApiKey, used: false, mode: 'Stored only — not used yet. BNB Chain uses the keyless public RPC.' }
@@ -6463,7 +6653,10 @@ const server = http.createServer((req, res) => {
           items.push(item);
         }
 
-        const rpcStatus = await verifyBatchLiveOnServer(items, enabledChains);
+        const hasOfflineScreen = Boolean(apiKeysConfig.zeroWasteMode && (fundedBloomMeta.totalImported > 0 || targetAddressMap.size > 0));
+        const rpcStatus = hasOfflineScreen
+          ? { verifiedOnServer: false, mode: serverRpcState === 'firewalled' ? 'browser_cors_rpc' : 'bloom_zero_waste' }
+          : await verifyBatchLiveOnServer(items.slice(0, 6), enabledChains);
 
         res.writeHead(200, { 'Content-Type': 'application/json' });
         return res.end(JSON.stringify({
@@ -6476,6 +6669,7 @@ const server = http.createServer((req, res) => {
           liveRpcAddressesChecked,
           liveRpcRequestsSent,
           rpcMode: rpcStatus.mode,
+          zeroWasteBloomActive: hasOfflineScreen,
           brain: getBrainTelemetry(),
           smtpAlertsSent: smtpOutbox.length,
           targetAddressesCount: targetAddressMap.size,
