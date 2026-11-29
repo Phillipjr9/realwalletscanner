@@ -781,4 +781,6 @@ process.on('unhandledRejection', (err) => {
   } catch (_) {}
 });
 
-workerLoop();
+// Stagger worker startup slightly so all threads don't saturate the CPU at the
+// exact instant server.listen() and the initial health probe execute.
+setTimeout(workerLoop, 150 + (workerId % 8) * 40);

@@ -681,6 +681,7 @@ function trimMemoryCaches() {
     freed += workerReadyQueue.length - 300;
     workerReadyQueue.splice(0, workerReadyQueue.length - 300);
   }
+  if (typeof trimBrainMaps === 'function') freed += trimBrainMaps(true);
   if (freed > 0) console.warn(`[Memory] trimmed ${freed} cached entries under pressure`);
   return freed;
 }
@@ -689,6 +690,28 @@ function trimMemoryCaches() {
 // AUTONOMOUS COGNITIVE SELF-LEARNING BRAIN ENGINE (UCB1 + THOMPSON SAMPLING)
 // ============================================================================
 const BRAIN_STATE_PATH = path.join(DATA_DIR, 'cognitive_brain_state.json');
+const BRAIN_MAX_SUBSPACES = 20000;
+const BRAIN_PRUNE_SUBSPACES_TO = 14000;
+const BRAIN_MAX_BIGRAMS = 10000;
+const BRAIN_PRUNE_BIGRAMS_TO = 7000;
+const BRAIN_SAVE_MIN_INTERVAL_MS = 5000;
+
+const DEFAULT_BRAIN_ARMS = {
+  SemanticClusterBip39: { name: 'SemanticClusterBip39', alpha: 4.8, beta: 2.0, pulls: 12, reward: 9.2, weight: 1.38 },
+  MarkovOrder2Bip39:    { name: 'MarkovOrder2Bip39',    alpha: 4.5, beta: 2.0, pulls: 10, reward: 7.8, weight: 1.32 },
+  PhoneticRhythmBip39:  { name: 'PhoneticRhythmBip39',  alpha: 4.1, beta: 2.0, pulls: 9,  reward: 6.9, weight: 1.24 },
+  PositionalSalience:   { name: 'PositionalSalience',   alpha: 3.9, beta: 2.0, pulls: 8,  reward: 6.1, weight: 1.19 },
+  SubspaceNovelty:      { name: 'SubspaceNovelty',      alpha: 4.3, beta: 2.0, pulls: 11, reward: 8.4, weight: 1.29 },
+  ChecksumBitNeighbor:  { name: 'ChecksumBitNeighbor',  alpha: 3.7, beta: 2.1, pulls: 7,  reward: 5.2, weight: 1.12 },
+  TemporalPrngSubspace: { name: 'TemporalPrngSubspace', alpha: 3.6, beta: 2.1, pulls: 7,  reward: 5.0, weight: 1.08 },
+  DeepEntropyCsprng:    { name: 'DeepEntropyCsprng',    alpha: 3.4, beta: 2.0, pulls: 6,  reward: 4.5, weight: 1.02 }
+};
+
+function cloneDefaultBrainArms() {
+  const out = {};
+  for (const [k, v] of Object.entries(DEFAULT_BRAIN_ARMS)) out[k] = { ...v };
+  return out;
+}
 
 const brainState = {
   generation: 1,
@@ -698,44 +721,129 @@ const brainState = {
   totalSynthesized: 0,
   subspaceRepulsions: 0,
   lastThought: 'Cognitive Brain Engine v1.0 online — thinking & self-upgrading neural weights while scanning...',
-  arms: {
-    SemanticClusterBip39: { name: 'SemanticClusterBip39', alpha: 4.8, beta: 2.0, pulls: 12, reward: 9.2, weight: 1.38 },
-    MarkovOrder2Bip39:    { name: 'MarkovOrder2Bip39',    alpha: 4.5, beta: 2.0, pulls: 10, reward: 7.8, weight: 1.32 },
-    PhoneticRhythmBip39:  { name: 'PhoneticRhythmBip39',  alpha: 4.1, beta: 2.0, pulls: 9,  reward: 6.9, weight: 1.24 },
-    PositionalSalience:   { name: 'PositionalSalience',   alpha: 3.9, beta: 2.0, pulls: 8,  reward: 6.1, weight: 1.19 },
-    SubspaceNovelty:      { name: 'SubspaceNovelty',      alpha: 4.3, beta: 2.0, pulls: 11, reward: 8.4, weight: 1.29 },
-    ChecksumBitNeighbor:  { name: 'ChecksumBitNeighbor',  alpha: 3.7, beta: 2.1, pulls: 7,  reward: 5.2, weight: 1.12 },
-    TemporalPrngSubspace: { name: 'TemporalPrngSubspace', alpha: 3.6, beta: 2.1, pulls: 7,  reward: 5.0, weight: 1.08 },
-    DeepEntropyCsprng:    { name: 'DeepEntropyCsprng',    alpha: 3.4, beta: 2.0, pulls: 6,  reward: 4.5, weight: 1.02 }
-  },
+  arms: cloneDefaultBrainArms(),
   exhaustedSubspaces: {},
   learnedBigrams: {},
   recentThoughts: []
 };
+
+// O(1) counters kept in sync with brainState.exhaustedSubspaces / learnedBigrams so
+// /api/brain-status and executeCognitivePulse() never allocate Object.keys arrays.
+let exhaustedSubspacesCount = 0;
+let learnedBigramsCount = 0;
+
+function pruneBrainNumericMap(obj, maxKeys, keepKeys) {
+  if (!obj || typeof obj !== 'object' || Array.isArray(obj)) {
+    return { map: {}, count: 0, freed: 0 };
+  }
+  const entries = Object.entries(obj);
+  if (entries.length <= maxKeys) {
+    return { map: obj, count: entries.length, freed: 0 };
+  }
+  entries.sort((a, b) => (Number(b[1]) || 0) - (Number(a[1]) || 0));
+  const limit = Math.min(keepKeys, entries.length);
+  const next = {};
+  for (let i = 0; i < limit; i++) {
+    next[entries[i][0]] = entries[i][1];
+  }
+  return { map: next, count: limit, freed: entries.length - limit };
+}
+
+function trimBrainMaps(force = false) {
+  let freed = 0;
+  const subMax = force ? BRAIN_PRUNE_SUBSPACES_TO : BRAIN_MAX_SUBSPACES;
+  if (exhaustedSubspacesCount > subMax || !brainState.exhaustedSubspaces || typeof brainState.exhaustedSubspaces !== 'object') {
+    const res = pruneBrainNumericMap(brainState.exhaustedSubspaces, subMax, BRAIN_PRUNE_SUBSPACES_TO);
+    brainState.exhaustedSubspaces = res.map;
+    exhaustedSubspacesCount = res.count;
+    freed += res.freed;
+  }
+  const bgMax = force ? BRAIN_PRUNE_BIGRAMS_TO : BRAIN_MAX_BIGRAMS;
+  if (learnedBigramsCount > bgMax || !brainState.learnedBigrams || typeof brainState.learnedBigrams !== 'object') {
+    const res = pruneBrainNumericMap(brainState.learnedBigrams, bgMax, BRAIN_PRUNE_BIGRAMS_TO);
+    brainState.learnedBigrams = res.map;
+    learnedBigramsCount = res.count;
+    freed += res.freed;
+  }
+  return freed;
+}
+
+let lastBrainStateSaveAt = 0;
+let savingBrainState = false;
+let brainStateSavePending = false;
+function saveBrainState(force = false) {
+  if (!force && (Date.now() - lastBrainStateSaveAt) < BRAIN_SAVE_MIN_INTERVAL_MS) {
+    brainStateSavePending = true;
+    return;
+  }
+  if (savingBrainState) {
+    if (force) brainStateSavePending = true;
+    return;
+  }
+  savingBrainState = true;
+  brainStateSavePending = false;
+  setImmediate(async () => {
+    try {
+      trimBrainMaps(false);
+      await writeFileAtomicAsync(BRAIN_STATE_PATH, JSON.stringify(brainState));
+      lastBrainStateSaveAt = Date.now();
+    } catch (_) {
+    } finally {
+      savingBrainState = false;
+      if (brainStateSavePending && (Date.now() - lastBrainStateSaveAt) >= BRAIN_SAVE_MIN_INTERVAL_MS) {
+        brainStateSavePending = false;
+        saveBrainState(false);
+      }
+    }
+  });
+}
+
+function flushBrainStateSync() {
+  try {
+    trimBrainMaps(false);
+    fs.writeFileSync(BRAIN_STATE_PATH, JSON.stringify(brainState));
+    lastBrainStateSaveAt = Date.now();
+  } catch (_) {}
+}
 
 function loadBrainState() {
   try {
     if (fs.existsSync(BRAIN_STATE_PATH)) {
       const saved = loadJsonOr(BRAIN_STATE_PATH, null);
       if (saved && typeof saved.generation === 'number') {
+        const mergedArms = cloneDefaultBrainArms();
+        if (saved.arms && typeof saved.arms === 'object' && !Array.isArray(saved.arms)) {
+          for (const [name, arm] of Object.entries(saved.arms)) {
+            if (arm && typeof arm === 'object' && Number.isFinite(Number(arm.alpha)) && Number.isFinite(Number(arm.beta))) {
+              mergedArms[name] = { ...(mergedArms[name] || { name }), ...arm, name: arm.name || name };
+            }
+          }
+        }
         Object.assign(brainState, saved);
+        brainState.arms = mergedArms;
+        if (!brainState.exhaustedSubspaces || typeof brainState.exhaustedSubspaces !== 'object' || Array.isArray(brainState.exhaustedSubspaces)) {
+          brainState.exhaustedSubspaces = {};
+        }
+        if (!brainState.learnedBigrams || typeof brainState.learnedBigrams !== 'object' || Array.isArray(brainState.learnedBigrams)) {
+          brainState.learnedBigrams = {};
+        }
+        if (!Array.isArray(brainState.recentThoughts)) {
+          brainState.recentThoughts = [];
+        }
       }
     }
   } catch (_) {}
-}
-
-let savingBrainState = false;
-function saveBrainState() {
-  if (savingBrainState) return;
-  savingBrainState = true;
-  setImmediate(async () => {
-    try {
-      await writeFileAtomicAsync(BRAIN_STATE_PATH, JSON.stringify(brainState, null, 2));
-    } catch (_) {
-    } finally {
-      savingBrainState = false;
-    }
-  });
+  const subRes = pruneBrainNumericMap(brainState.exhaustedSubspaces, BRAIN_MAX_SUBSPACES, BRAIN_PRUNE_SUBSPACES_TO);
+  brainState.exhaustedSubspaces = subRes.map;
+  exhaustedSubspacesCount = subRes.count;
+  const bgRes = pruneBrainNumericMap(brainState.learnedBigrams, BRAIN_MAX_BIGRAMS, BRAIN_PRUNE_BIGRAMS_TO);
+  brainState.learnedBigrams = bgRes.map;
+  learnedBigramsCount = bgRes.count;
+  const prunedTotal = subRes.freed + bgRes.freed;
+  if (prunedTotal > 0) {
+    console.log(`[Brain] Compacted ${prunedTotal.toLocaleString()} legacy subspace/bigram cache entries on startup`);
+    saveBrainState(true);
+  }
 }
 
 loadBrainState();
@@ -894,6 +1002,13 @@ function synthesizeCognitiveCandidate(allowedArmNames = null, useRepulsion = tru
   return null;
 }
 
+function setBrainBigramWeight(bg, weight) {
+  if (!Object.prototype.hasOwnProperty.call(brainState.learnedBigrams, bg)) {
+    learnedBigramsCount++;
+  }
+  brainState.learnedBigrams[bg] = weight;
+}
+
 function recordBrainFeedback(item, isHit) {
   const armName = item.brainArm || 'SemanticClusterBip39';
   const arm = brainState.arms[armName] || brainState.arms.SemanticClusterBip39;
@@ -906,10 +1021,16 @@ function recordBrainFeedback(item, isHit) {
     const words = String(item.input || '').split(' ');
     for (let i = 0; i < words.length - 1; i++) {
       const bg = `${words[i]}->${words[i + 1]}`;
-      brainState.learnedBigrams[bg] = Math.min(3.0, +((brainState.learnedBigrams[bg] || 1.0) + 0.18).toFixed(3));
+      const prevW = Object.prototype.hasOwnProperty.call(brainState.learnedBigrams, bg) ? brainState.learnedBigrams[bg] : 1.0;
+      setBrainBigramWeight(bg, Math.min(3.0, +(prevW + 0.18).toFixed(3)));
     }
   } else {
-    brainState.exhaustedSubspaces[sig] = (brainState.exhaustedSubspaces[sig] || 0) + 1;
+    if (!Object.prototype.hasOwnProperty.call(brainState.exhaustedSubspaces, sig)) {
+      exhaustedSubspacesCount++;
+      brainState.exhaustedSubspaces[sig] = 1;
+    } else {
+      brainState.exhaustedSubspaces[sig] = (Number(brainState.exhaustedSubspaces[sig]) || 0) + 1;
+    }
     arm.beta += 0.18;
     arm.reward += (item.fitness || 0.76) * 0.82;
     if ((item.fitness || 0) >= 0.85) {
@@ -917,9 +1038,14 @@ function recordBrainFeedback(item, isHit) {
       const words = String(item.input || '').split(' ');
       for (let i = 0; i < Math.min(4, words.length - 1); i++) {
         const bg = `${words[i]}->${words[i + 1]}`;
-        brainState.learnedBigrams[bg] = Math.min(2.5, +((brainState.learnedBigrams[bg] || 1.0) + 0.04).toFixed(3));
+        const prevW = Object.prototype.hasOwnProperty.call(brainState.learnedBigrams, bg) ? brainState.learnedBigrams[bg] : 1.0;
+        setBrainBigramWeight(bg, Math.min(2.5, +(prevW + 0.04).toFixed(3)));
       }
     }
+  }
+
+  if (exhaustedSubspacesCount > BRAIN_MAX_SUBSPACES || learnedBigramsCount > BRAIN_MAX_BIGRAMS) {
+    trimBrainMaps(false);
   }
 }
 
@@ -932,8 +1058,8 @@ function executeCognitivePulse(forceGenerationUpgrade = false) {
   const ranked = Object.values(brainState.arms).sort(
     (a, b) => (b.alpha / (b.alpha + b.beta)) - (a.alpha / (a.alpha + a.beta))
   );
-  const topArm = ranked[0];
-  const lowArm = ranked[ranked.length - 1];
+  const topArm = ranked[0] || DEFAULT_BRAIN_ARMS.SemanticClusterBip39;
+  const lowArm = ranked[ranked.length - 1] || topArm;
 
   for (const arm of ranked) {
     const post = arm.alpha / (arm.alpha + arm.beta);
@@ -948,8 +1074,8 @@ function executeCognitivePulse(forceGenerationUpgrade = false) {
     upgradedGen = true;
   }
 
-  const subspaceCount = Object.keys(brainState.exhaustedSubspaces).length;
-  const bigramCount = Object.keys(brainState.learnedBigrams).length;
+  const subspaceCount = exhaustedSubspacesCount;
+  const bigramCount = learnedBigramsCount;
   const iqBoost = Math.log10(Math.max(10, brainState.totalSynthesized + subspaceCount * 4 + bigramCount * 8)) * 2.2;
   brainState.cognitiveIq = +Math.min(240, Math.max(brainState.cognitiveIq, 112 + brainState.generation * 1.4 + iqBoost)).toFixed(1);
 
@@ -966,7 +1092,7 @@ function executeCognitivePulse(forceGenerationUpgrade = false) {
   });
   if (brainState.recentThoughts.length > 20) brainState.recentThoughts.pop();
 
-  saveBrainState();
+  saveBrainState(Boolean(forceGenerationUpgrade));
   return getBrainTelemetry();
 }
 
@@ -974,7 +1100,7 @@ function getBrainTelemetry() {
   const ranked = Object.values(brainState.arms).sort(
     (a, b) => (b.alpha / (b.alpha + b.beta)) - (a.alpha / (a.alpha + a.beta))
   );
-  const topArm = ranked[0];
+  const topArm = ranked[0] || DEFAULT_BRAIN_ARMS.SemanticClusterBip39;
   const topConf = ((topArm.alpha / (topArm.alpha + topArm.beta)) * 100).toFixed(1);
   return {
     version: getBrainVersionTag(),
@@ -986,8 +1112,8 @@ function getBrainTelemetry() {
     explorationTemp: brainState.explorationTemp,
     totalSynthesized: brainState.totalSynthesized,
     subspaceRepulsions: brainState.subspaceRepulsions,
-    exhaustedSubspacesCount: Object.keys(brainState.exhaustedSubspaces).length,
-    learnedBigramsCount: Object.keys(brainState.learnedBigrams).length,
+    exhaustedSubspacesCount,
+    learnedBigramsCount,
     lastThought: brainState.lastThought,
     arms: ranked.map(a => ({
       name: a.name,
@@ -1980,19 +2106,20 @@ function savePendingVerificationLeads() {
   // re-save once the current write finishes.
   if (savingPendingLeads) { pendingLeadsResave = true; return; }
   savingPendingLeads = true;
-  // Coalesce: many requeues per batch collapse into one write.
-  setTimeout(() => {
+  // Coalesce: many requeues per batch collapse into one non-blocking write.
+  const timer = setTimeout(async () => {
     try {
       if (pendingVerificationLeads.length > VERIFY_LEADS_FILE_LIMIT) {
         pendingVerificationLeads.length = VERIFY_LEADS_FILE_LIMIT;
       }
-      fs.writeFileSync(PENDING_VERIFICATION_FILE, JSON.stringify(pendingVerificationLeads, null, 2));
+      await writeFileAtomicAsync(PENDING_VERIFICATION_FILE, JSON.stringify(pendingVerificationLeads));
     } catch (_) {}
     finally {
       savingPendingLeads = false;
       if (pendingLeadsResave) { pendingLeadsResave = false; savePendingVerificationLeads(); }
     }
-  }, 400);
+  }, 1500);
+  if (timer.unref) timer.unref();
 }
 
 function pendingVerificationCount() {
@@ -2094,15 +2221,16 @@ let deferredResave = false;
 function saveDeferredVerificationLeads() {
   if (savingDeferred) { deferredResave = true; return; }
   savingDeferred = true;
-  setTimeout(() => {
+  const timer = setTimeout(async () => {
     try {
-      fs.writeFileSync(DEFERRED_VERIFICATION_FILE, JSON.stringify(deferredVerificationLeads, null, 2));
+      await writeFileAtomicAsync(DEFERRED_VERIFICATION_FILE, JSON.stringify(deferredVerificationLeads));
     } catch (_) {}
     finally {
       savingDeferred = false;
       if (deferredResave) { deferredResave = false; saveDeferredVerificationLeads(); }
     }
-  }, 400);
+  }, 1500);
+  if (timer.unref) timer.unref();
 }
 
 async function runVerificationPump() {
@@ -3345,6 +3473,7 @@ function writeDiagnosticReport() {
 
 let diagTimer = null;
 let diagTickCount = 0;
+let diagLoopSampleCount = 0;
 function diagStart() {
   if (diagTimer) return;
   // Event-loop lag sample (1s) — the earliest sign that the app is choked.
@@ -3353,6 +3482,10 @@ function diagStart() {
     const lag = Math.max(0, now - diagLoopLastAt - 1000);
     diagLoopLastAt = now;
     diagLoopLagMs = Math.round(diagLoopLagMs * 0.6 + lag * 0.4);
+    diagLoopSampleCount++;
+    if (diagLoopSampleCount % 15 === 0) {
+      try { loopDelayMonitor.reset(); } catch (_) {}
+    }
   }, 1000);
   if (loopTimer.unref) loopTimer.unref();
 
@@ -4238,20 +4371,19 @@ function getApiKeysStatusSummary() {
 }
 
 // Background Autonomous Smart Hunter Daemon (supplements worker_threads pool across all vectors)
-// Yields automatically when the HTTP/SMTP event loop is saturated so the live
-// preview stays responsive; the multi-core worker pool keeps scanning regardless.
+// Yields during boot and whenever the HTTP/SMTP event loop is busy so health checks
+// and the UI stay sub-10ms; the multi-core worker pool keeps scanning continuously.
 setInterval(() => {
   if (!serverDaemonActive) return;
+  if ((Date.now() - serverDaemonStartedAt) < 1500) return;
+  if (workerReadyQueue.length >= 300) return;
   try {
-    const p99LagMs = loopDelayMonitor.percentile(99) / 1e6;
-    if (p99LagMs > 120) return; // preview would stutter — skip this supplemental tick
-    const tickBudget = p99LagMs > 60 ? 2 : 6;
-    for (let i = 0; i < tickBudget; i++) {
-      const item = generateSmartCandidate(ALL_VECTOR_KEYS);
-      processIncomingDaemonCandidate(item);
-    }
+    const p95LagMs = loopDelayMonitor.percentile(95) / 1e6;
+    if (diagLoopLagMs > 35 || p95LagMs > 60) return;
+    const item = generateSmartCandidate(ALL_VECTOR_KEYS);
+    processIncomingDaemonCandidate(item);
   } catch (_) {}
-}, 90).unref();
+}, 150).unref();
 
 // Embedded RFC-5321 Local SMTP Server on 127.0.0.1:<LOCAL_SMTP_PORT> for zero-latency local SMTP verification & spooling
 const localSmtpServer = net.createServer((socket) => {
@@ -5665,8 +5797,20 @@ const server = http.createServer((req, res) => {
     return res.end();
   }
 
+  if (url.pathname === '/api/health') {
+    res.writeHead(200, { 'Content-Type': 'application/json', 'Cache-Control': 'no-store' });
+    return res.end(JSON.stringify({
+      ok: true,
+      app: 'CodeHaven Workstation',
+      version: APP_VERSION,
+      pid: process.pid,
+      port: PORT,
+      uptimeSec: Math.floor((Date.now() - serverDaemonStartedAt) / 1000)
+    }));
+  }
+
   if (url.pathname === '/api/brain-status') {
-    res.writeHead(200, { 'Content-Type': 'application/json' });
+    res.writeHead(200, { 'Content-Type': 'application/json', 'Cache-Control': 'no-store' });
     return res.end(JSON.stringify(getBrainTelemetry()));
   }
 
@@ -7335,14 +7479,14 @@ function gracefulShutdown(signal) {
   shuttingDown = true;
   console.log(`[Shutdown] ${signal} received — flushing vaults and checkpoints...`);
   try { saveCheckpoint(); } catch (_) {}
-  try { saveBrainState(); } catch (_) {}
+  try { flushBrainStateSync(); } catch (_) {}
   try { saveEverHeldVaultToDisk && saveEverHeldVaultToDisk(); } catch (_) {}
   // The verification backlog writes are coalesced; flush them synchronously so
   // a restart never drops the batch that was just processed.
   try {
     if (pendingVerificationLeads.length > VERIFY_LEADS_FILE_LIMIT) pendingVerificationLeads.length = VERIFY_LEADS_FILE_LIMIT;
-    fs.writeFileSync(PENDING_VERIFICATION_FILE, JSON.stringify(pendingVerificationLeads, null, 2));
-    fs.writeFileSync(DEFERRED_VERIFICATION_FILE, JSON.stringify(deferredVerificationLeads, null, 2));
+    fs.writeFileSync(PENDING_VERIFICATION_FILE, JSON.stringify(pendingVerificationLeads));
+    fs.writeFileSync(DEFERRED_VERIFICATION_FILE, JSON.stringify(deferredVerificationLeads));
   } catch (_) {}
   try { writeDiagnosticReport(); } catch (_) {}
   try { serverDaemonActive = false; } catch (_) {}

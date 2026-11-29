@@ -182,8 +182,8 @@ function getJson(port, pathname, timeoutMs = 900) {
   });
 }
 
-async function isWorkstation(port) {
-  const res = await getJson(port, '/api/brain-status');
+async function isWorkstation(port, timeoutMs = 900) {
+  const res = await getJson(port, '/api/brain-status', timeoutMs);
   if (!res || res.status !== 200) return false;
   return res.body.includes('{');
 }
@@ -239,11 +239,11 @@ function defaultDataDir() {
   return path.join(process.env.XDG_DATA_HOME || path.join(home, '.local', 'share'), 'codehaven-workstation');
 }
 
-function waitForWorkstation(port, { timeoutMs = 45000, intervalMs = 250 } = {}) {
+function waitForWorkstation(port, { timeoutMs = 60000, intervalMs = 250, requestTimeoutMs = 3500 } = {}) {
   const startedAt = Date.now();
   return new Promise((resolve, reject) => {
     const tick = async () => {
-      if (await isWorkstation(port)) return resolve(true);
+      if (await isWorkstation(port, requestTimeoutMs)) return resolve(true);
       if (Date.now() - startedAt > timeoutMs) {
         return reject(new Error(`Workstation did not answer on 127.0.0.1:${port} within ${Math.round(timeoutMs / 1000)}s`));
       }
@@ -361,7 +361,7 @@ async function startWorkstation(options = {}) {
           if (stopping) return;
           try {
             child = spawnChild();
-            await waitForWorkstation(port, { timeoutMs: 45000 });
+            await waitForWorkstation(port);
             restarts = 0;
             log('Workstation recovered after startup failure');
             if (onRestart) onRestart({ port, url: `http://127.0.0.1:${port}/?desktop=1` });
@@ -386,7 +386,7 @@ async function startWorkstation(options = {}) {
         if (stopping) return;
         try {
           child = spawnChild();
-          await waitForWorkstation(port, { timeoutMs: 45000 });
+          await waitForWorkstation(port);
           restarts = 0;
           log('Workstation restarted');
           if (onRestart) onRestart({ port, url: `http://127.0.0.1:${port}/?desktop=1` });
@@ -425,6 +425,7 @@ async function startWorkstation(options = {}) {
     try { child.kill('SIGTERM'); } catch (_) {}
     // The log stream may still be buffered, so prefer the in-memory tail.
     await new Promise((r) => setTimeout(r, 150));
+    try { logStream.end(); } catch (_) {}
     const tail = (outputTail.trim() || readLogTail(logFile)).trim();
     throw new Error(`${err.message}${tail ? `\n\n${tail}` : ''}`);
   } finally {
