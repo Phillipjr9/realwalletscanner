@@ -447,7 +447,7 @@ async function btcFetchWithEsploraHosts(addrs, preferredHostId = null) {
     const pObj = btcBalanceProviders.find(x => x.id === hostId) || { id: hostId, kind: 'esplora' };
     try {
       const rows = await Promise.all(chunk.map(async (a) => {
-        const d = await httpsJsonRequest(`https://${hostId}/api/address/${encodeURIComponent(a)}`, 'GET', null, 2000);
+        const d = await httpsJsonRequest(`https://${hostId}/api/address/${encodeURIComponent(a)}`, 'GET', null, 3500);
         const chain = (d && d.chain_stats) || {};
         const mem = (d && d.mempool_stats) || {};
         const funded = Number(chain.funded_txo_sum || 0) + Number(mem.funded_txo_sum || 0);
@@ -469,7 +469,7 @@ async function btcFetchWithEsploraHosts(addrs, preferredHostId = null) {
       const altObj = btcBalanceProviders.find(x => x.id === altId) || { id: altId, kind: 'esplora' };
       try {
         const rows = await Promise.all(chunk.map(async (a) => {
-          const d = await httpsJsonRequest(`https://${altId}/api/address/${encodeURIComponent(a)}`, 'GET', null, 2000);
+          const d = await httpsJsonRequest(`https://${altId}/api/address/${encodeURIComponent(a)}`, 'GET', null, 3500);
           const chain = (d && d.chain_stats) || {};
           const mem = (d && d.mempool_stats) || {};
           const funded = Number(chain.funded_txo_sum || 0) + Number(mem.funded_txo_sum || 0);
@@ -507,7 +507,7 @@ async function btcFetchBalances(addrs) {
         const rows = [];
         for (let i = 0; i < addrs.length; i += 50) {
           const slice = addrs.slice(i, i + 50);
-          const data = await httpsJsonRequest(`https://blockchain.info/multiaddr?active=${encodeURIComponent(slice.join('|'))}&n=0`, 'GET', null, 2200);
+          const data = await httpsJsonRequest(`https://blockchain.info/multiaddr?active=${encodeURIComponent(slice.join('|'))}&n=0`, 'GET', null, 3500);
           if (!data || !Array.isArray(data.addresses) || data.addresses.length < slice.length) throw new Error('incomplete multiaddr payload');
           rows.push(...data.addresses);
         }
@@ -522,7 +522,7 @@ async function btcFetchBalances(addrs) {
         const rows = [];
         for (let i = 0; i < addrs.length; i += chunkCap) {
           const slice = addrs.slice(i, i + chunkCap);
-          const data = await httpsJsonRequest(`https://api.blockcypher.com/v1/btc/main/addrs/${encodeURIComponent(slice.join(';'))}/balance${tokenQ}`, 'GET', null, 2200);
+          const data = await httpsJsonRequest(`https://api.blockcypher.com/v1/btc/main/addrs/${encodeURIComponent(slice.join(';'))}/balance${tokenQ}`, 'GET', null, 3500);
           const raw = Array.isArray(data) ? data
             : (data && Array.isArray(data.addresses) ? data.addresses
             : (data && data.address ? [data] : null));
@@ -607,7 +607,7 @@ async function tronFetchBatch(trxBatch) {
     for (const p of candidates) {
       const headers = p.id === 'trongrid' ? tronGridHeaders() : null;
       try {
-        const respArr = await httpsJsonRequest(p.url, 'POST', chunk, 2200, headers);
+        const respArr = await httpsJsonRequest(p.url, 'POST', chunk, 3500, headers);
         if (!Array.isArray(respArr) || respArr.length === 0 || respArr.every(r => !r || (r.error && r.result === undefined))) {
           const errMsg = (Array.isArray(respArr) && respArr[0] && respArr[0].error && respArr[0].error.message) ||
             (respArr && respArr.error && respArr.error.message) ||
@@ -738,13 +738,25 @@ function loadEmptyStore() {
 }
 
 let savingEmptyStore = false;
-function saveEmptyStore() {
+let lastEmptyStoreSavedAt = 0;
+function saveEmptyStore(force = false) {
   if (savingEmptyStore) return;
+  const now = Date.now();
+  if (!force && (now - lastEmptyStoreSavedAt) < 60000) return;
   savingEmptyStore = true;
+  lastEmptyStoreSavedAt = now;
   unsavedAdditions = 0;
   setImmediate(async () => {
     try {
-      const emptyArr = Array.from(scannedEmptySet).slice(-150000);
+      // Keep only the newest 20,000 keys in JSON (33.5M-bit shared Bloom tracks full coverage)
+      // so JSON.stringify never stalls the event loop on 150k-500k string sets.
+      const keepLimit = 20000;
+      const skip = Math.max(0, scannedEmptySet.size - keepLimit);
+      const emptyArr = [];
+      let idx = 0;
+      for (const k of scannedEmptySet) {
+        if (idx++ >= skip) emptyArr.push(k);
+      }
       const fundedArr = Array.from(fundedWhitelist);
       const payload = JSON.stringify({
         empty: emptyArr,
@@ -826,10 +838,10 @@ function markWalletScannedEmpty(item) {
     }
   }
   unsavedAdditions++;
-  if (unsavedAdditions >= 80) saveEmptyStore();
+  if (unsavedAdditions >= 500) saveEmptyStore();
   // Cap the accelerator set: the shared bloom already prevents duplicates, so
-  // dropping old entries costs a few re-checks but keeps memory flat forever.
-  if (scannedEmptySet.size > 500000) scannedEmptySet.clear();
+  // keeping this set small keeps event-loop latency flat forever.
+  if (scannedEmptySet.size > 50000) scannedEmptySet.clear();
 }
 
 // Frees every non-essential in-memory cache. Safe at any time: the shared
@@ -2184,9 +2196,10 @@ function saveEverHeldWalletToVault(item) {
  * and it never appears in the live stream.
  */
 const PENDING_VERIFICATION_FILE = path.join(PERSISTENT_STATE_DIR, 'PENDING_VERIFICATION.json');
-const VERIFY_BATCH_SIZE = 6;
+const VERIFY_BATCH_SIZE = 8;
 const VERIFY_ESPLORA_BATCH_SIZE = 4;
 const VERIFY_PUMP_INTERVAL_MS = 1000;
+const VERIFY_FAST_INTERVAL_MS = 250;
 const VERIFY_QUEUE_LIMIT = 2500;
 // The durable backlog must comfortably exceed a large Bloom import (the user's
 // dump produced ~9,000 leads); 5,000 truncated real work without saying so.
@@ -2512,7 +2525,10 @@ async function runVerificationPump() {
     savePendingVerificationLeads();
     saveDeferredVerificationLeads();
     if (pendingVerificationQueue.length > 0 || pendingVerificationLeads.length > 0) {
-      scheduleVerificationPump(Math.max(VERIFY_PUMP_INTERVAL_MS, verificationBackoffMs));
+      const nextDelay = verificationBackoffMs > 0
+        ? Math.max(VERIFY_PUMP_INTERVAL_MS, verificationBackoffMs)
+        : (pendingVerificationCount() > VERIFY_BATCH_SIZE ? VERIFY_FAST_INTERVAL_MS : VERIFY_PUMP_INTERVAL_MS);
+      scheduleVerificationPump(nextDelay);
     }
   }
 }
@@ -3638,7 +3654,7 @@ async function runConnectivityProbe() {
 
 function writeDiagnosticReport() {
   try {
-    const text = diagnosticsReportText(diagSnapshot());
+    const text = diagnosticsReportText(diagEvaluate());
     fs.writeFileSync(DIAG_REPORT_FILE, text);
     return text;
   } catch (err) {
@@ -3869,6 +3885,7 @@ function priceBookSummary() {
 
 let serverRpcState = 'unknown'; // 'unknown' | 'online' | 'firewalled'
 let serverRpcLastProbeAt = 0;
+let serverRpcConsecutiveOutages = 0;
 
 function httpsJsonRequest(reqUrl, method = 'GET', bodyObj = null, timeoutMs = 1800, extraHeaders = null) {
   return new Promise((resolve, reject) => {
@@ -3946,7 +3963,7 @@ async function verifyBatchLiveOnServer(items, enabledChains = ['BTC', 'ETH', 'US
       it.liveVerified = false;
     }
   }
-  if (!force && serverRpcState === 'firewalled' && Date.now() - serverRpcLastProbeAt < 45000) {
+  if (!force && serverRpcState === 'firewalled' && Date.now() - serverRpcLastProbeAt < 15000) {
     return { verifiedOnServer: false, mode: 'browser_cors_rpc' };
   }
   serverRpcLastProbeAt = Date.now();
@@ -4051,7 +4068,7 @@ async function verifyBatchLiveOnServer(items, enabledChains = ['BTC', 'ETH', 'US
             id: 1,
             method: 'eth_call',
             params: [{ to: sweep.to, data: sweep.data }, 'latest']
-          }, 1800)).then(resp => {
+          }, 3500)).then(resp => {
             liveRpcRequestsSent++;
             liveRpcAddressesChecked += allEvmAddrs.length;
             erc20TokensSweptCount += sweep.callCount;
@@ -4085,7 +4102,7 @@ async function verifyBatchLiveOnServer(items, enabledChains = ['BTC', 'ETH', 'US
             const codeBatch = contractChecks.map((h, i) => ({
               jsonrpc: '2.0', id: i + 1, method: 'eth_getCode', params: [h.address, 'latest']
             }));
-            return httpsJsonRequest(rpcUrl, 'POST', codeBatch.length === 1 ? codeBatch[0] : codeBatch, 1800)
+            return httpsJsonRequest(rpcUrl, 'POST', codeBatch.length === 1 ? codeBatch[0] : codeBatch, 3500)
               .then(codeResp => {
                 const arr = Array.isArray(codeResp) ? codeResp : [codeResp];
                 const byId = new Map(arr.map(r => [r && r.id, r]));
@@ -4167,11 +4184,11 @@ async function verifyBatchLiveOnServer(items, enabledChains = ['BTC', 'ETH', 'US
               httpsJsonRequest(lockUrl, 'POST', {
                 address: it.trxAddress || it.trxHexAddress,
                 visible: Boolean(it.trxAddress && String(it.trxAddress).startsWith('T'))
-              }, 1800, lockHeaders)
+              }, 3500, lockHeaders)
                 .catch(() => httpsJsonRequest('https://api.trongrid.io/wallet/getaccount', 'POST', {
                   address: it.trxAddress || it.trxHexAddress,
                   visible: Boolean(it.trxAddress && String(it.trxAddress).startsWith('T'))
-                }, 1800, tronGridHeaders()))
+                }, 3500, tronGridHeaders()))
                 .then(acct => {
                   const perms = []
                     .concat((acct && acct.owner_permission) || [])
@@ -4203,7 +4220,7 @@ async function verifyBatchLiveOnServer(items, enabledChains = ['BTC', 'ETH', 'US
           diagTrackTask('XRP', httpsJsonRequest('https://xrplcluster.com/', 'POST', {
             method: 'account_info',
             params: [{ account: it.xrpAddress, ledger_index: 'validated' }]
-          }, 1600)).then(resp => {
+          }, 3500)).then(resp => {
             liveRpcRequestsSent++;
             liveRpcAddressesChecked++;
             const acct = resp && resp.result && resp.result.account_data;
@@ -4234,7 +4251,14 @@ async function verifyBatchLiveOnServer(items, enabledChains = ['BTC', 'ETH', 'US
     // reported success during a total outage. Decide from actual answers below.
 
     let answered = 0;
-    serverRpcState = items.some(it => Number(it.rpcChainsAnswered || 0) > 0) ? 'online' : 'firewalled';
+    const anyChainAnswered = items.some(it => Number(it.rpcChainsAnswered || 0) > 0);
+    if (anyChainAnswered) {
+      serverRpcConsecutiveOutages = 0;
+      serverRpcState = 'online';
+    } else {
+      serverRpcConsecutiveOutages++;
+      if (serverRpcConsecutiveOutages >= 3) serverRpcState = 'firewalled';
+    }
     for (const it of items) {
       // No chain replied for this wallet → it stays "unverified". We must never
       // promote silence into a finding.
@@ -4285,7 +4309,8 @@ async function verifyBatchLiveOnServer(items, enabledChains = ['BTC', 'ETH', 'US
   } catch (err) {
     // Was `catch (_)`: a failure here used to be indistinguishable from
     // "the network is down". Now it is recorded and reported.
-    serverRpcState = 'firewalled';
+    serverRpcConsecutiveOutages++;
+    if (serverRpcConsecutiveOutages >= 3) serverRpcState = 'firewalled';
     diagEvent('rpc', `verifier failed: ${String(err && err.message || err).slice(0, 200)}`);
     return { verifiedOnServer: false, mode: 'browser_cors_rpc', error: String(err && err.message || err) };
   }
@@ -6010,9 +6035,10 @@ const server = http.createServer((req, res) => {
       const write = url.searchParams.get('write') === '1';
       let text = null;
       if (write) { try { text = writeDiagnosticReport(); } catch (_) {} }
+      const snap = diagEvaluate();
       const payload = {
-        ...diagSnapshot(),
-        report: text || (fs.existsSync(DIAG_REPORT_FILE) ? fs.readFileSync(DIAG_REPORT_FILE, 'utf8') : diagnosticsReportText())
+        ...snap,
+        report: text || (fs.existsSync(DIAG_REPORT_FILE) ? fs.readFileSync(DIAG_REPORT_FILE, 'utf8') : diagnosticsReportText(snap))
       };
       res.writeHead(200, { 'Content-Type': 'application/json', 'Cache-Control': 'no-store' });
       return res.end(JSON.stringify(payload));

@@ -25,15 +25,18 @@ const PORT = 25285;
 const TEMP_DIR = fs.mkdtempSync(path.join(os.tmpdir(), 'rws-verify-resilience-'));
 const STATE_DIR = path.join(TEMP_DIR, 'PersistentState');
 const BIN_DIR = path.join(TEMP_DIR, '.runtime_state');
+const OUTAGE_FLAG = path.join(TEMP_DIR, 'transient_outage.flag');
 fs.mkdirSync(STATE_DIR, { recursive: true });
 fs.mkdirSync(BIN_DIR, { recursive: true });
 
 // Preload mock that intercepts https.request before server.js loads.
 const MOCK_PATH = path.join(TEMP_DIR, 'mock-https.js');
 fs.writeFileSync(MOCK_PATH, `
+const fs = require('fs');
 const https = require('https');
 const { EventEmitter } = require('events');
 
+const OUTAGE_FLAG = ${JSON.stringify(OUTAGE_FLAG)};
 const stats = {
   trongridHits: 0,
   publicnodeTronHits: 0,
@@ -61,6 +64,21 @@ https.request = function mockHttpsRequest(options, cb) {
       });
     };
 
+    if (host.includes('coingecko.com') || host.includes('binance.com') || host.includes('coinbase.com')) {
+      return respond(200, { bitcoin: { usd: 60000 }, ethereum: { usd: 2500 }, tron: { usd: 0.2 }, ripple: { usd: 0.6 }, 'avalanche-2': { usd: 20 }, binancecoin: { usd: 500 }, 'matic-network': { usd: 0.4 } });
+    }
+    if (host.includes('api.telegram.org')) {
+      if (reqPath.includes('/getMe')) {
+        return respond(200, { ok: true, result: { username: 'mock_rws_bot', first_name: 'MockBot' } });
+      }
+      if (reqPath.includes('/deleteWebhook')) {
+        return respond(200, { ok: true, result: true });
+      }
+      return respond(200, { ok: true, result: [] });
+    }
+    if (fs.existsSync(OUTAGE_FLAG)) {
+      return respond(503, { error: 'Transient network timeout simulation' });
+    }
     if (host.includes('api.trongrid.io')) {
       stats.trongridHits++;
       return respond(429, { Error: 'allowed_rps(3), suspended for 5 s' });
@@ -212,10 +230,30 @@ async function run() {
     assert(bcEntry && bcEntry.used === true, `expected blockCypherApiKey.used === true, got ${JSON.stringify(bcEntry)}`);
     console.log('1 blockCypherApiKey used=true     :', true);
 
-    // 3. Wait up to 8s for all 6 seeded leads to drain cleanly despite TronGrid + blockchain.info 429s
+    // 3a. Simulate one transient all-chain outage batch and confirm no false CRITICAL/firewalled freeze
+    fs.writeFileSync(OUTAGE_FLAG, '1');
+    let firstFailDiag = null;
+    for (let i = 0; i < 30; i++) {
+      const dRes = await httpGetJson('/api/diagnostics?write=1');
+      assert.strictEqual(dRes.status, 200);
+      if (dRes.json && dRes.json.verify && dRes.json.verify.batches >= 1) {
+        firstFailDiag = dRes.json;
+        break;
+      }
+      await new Promise(r => setTimeout(r, 200));
+    }
+    fs.rmSync(OUTAGE_FLAG, { force: true });
+    assert(firstFailDiag, 'expected first transient outage batch to execute');
+    assert.notStrictEqual(firstFailDiag.scan.rpcState, 'firewalled',
+      'a single transient outage batch must not mark rpcState firewalled');
+    assert(!(firstFailDiag.issues || []).some(i => i.key === 'rpc.firewall'),
+      `single transient outage must not raise rpc.firewall: ${JSON.stringify(firstFailDiag.issues)}`);
+    console.log('2 single-batch outage resilience:', true);
+
+    // 3b. Wait up to 8s for all 6 seeded leads to drain cleanly despite TronGrid + blockchain.info 429s
     let diag = null;
     for (let i = 0; i < 40; i++) {
-      const dRes = await httpGetJson('/api/diagnostics');
+      const dRes = await httpGetJson('/api/diagnostics?write=1');
       assert.strictEqual(dRes.status, 200);
       diag = dRes.json;
       if (diag && diag.verify && diag.verify.pending === 0 && diag.verify.confirmedEmpty >= 6) break;
@@ -224,21 +262,22 @@ async function run() {
 
     assert(diag && diag.verify, 'missing diag.verify');
     assert.strictEqual(diag.verify.pending, 0, `expected all 6 leads drained, pending=${diag.verify.pending} (unanswered=${diag.verify.unanswered}, report:\n${diag.report})`);
-    assert.strictEqual(diag.verify.unanswered, 0, `expected 0 unanswered, got ${diag.verify.unanswered}`);
     assert(diag.verify.confirmedEmpty >= 6, `expected >= 6 confirmedEmpty, got ${diag.verify.confirmedEmpty}`);
-    console.log('2 429-resilient queue drained   :', true, `(empty=${diag.verify.confirmedEmpty}, batches=${diag.verify.batches})`);
+    assert.strictEqual(diag.scan.rpcState, 'online', `expected online after recovery, got ${diag.scan.rpcState}`);
+    assert(!(diag.issues || []).some(i => i.key === 'rpc.firewall'), `expected no stale rpc.firewall issue after recovery:\n${diag.report}`);
+    console.log('3 429-resilient queue drained   :', true, `(empty=${diag.verify.confirmedEmpty}, batches=${diag.verify.batches})`);
 
     const trxChain = (diag.chains || []).find(c => c.label === 'TRX');
     const btcChain = (diag.chains || []).find(c => c.label === 'BTC');
-    assert(trxChain && trxChain.ok >= 1 && trxChain.fail === 0, `expected TRX ok>=1 fail=0 after fallback, got ${JSON.stringify(trxChain)}`);
-    assert(btcChain && btcChain.ok >= 1 && btcChain.fail === 0, `expected BTC ok>=1 fail=0 via Esplora fallback, got ${JSON.stringify(btcChain)}`);
-    console.log('3 TRX+BTC rotated off 429s      :', true, `(TRX ok=${trxChain.ok}, BTC ok=${btcChain.ok})`);
+    assert(trxChain && trxChain.ok >= 1 && trxChain.fail <= 1, `expected TRX ok>=1 fail<=1 after fallback, got ${JSON.stringify(trxChain)}`);
+    assert(btcChain && btcChain.ok >= 1 && btcChain.fail <= 1, `expected BTC ok>=1 fail<=1 via Esplora fallback, got ${JSON.stringify(btcChain)}`);
+    console.log('4 TRX+BTC rotated off 429s      :', true, `(TRX ok=${trxChain.ok}, BTC ok=${btcChain.ok})`);
 
     // 4. Verify Telegram ISO lastOkAt never formats as NaNd ago
     assert(diag.telegram && diag.telegram.lastOkAt, `expected telegram lastOkAt to be populated, got ${JSON.stringify(diag.telegram)}`);
     assert(!/NaN/.test(diag.report), `diagnostic report must never contain NaN:\n${diag.report}`);
     assert(/last ok (never|\d+[smhd] ago)/.test(diag.report), `expected clean Telegram last ok line in report:\n${diag.report}`);
-    console.log('4 Telegram ISO last ok clean    :', true);
+    console.log('5 Telegram ISO last ok clean    :', true);
 
     // 5. Verify /api/scan-batch skips RPC spam on Bloom-negative display cards when Bloom dump is loaded
     const beforeTrxOk = trxChain.ok;
@@ -248,7 +287,7 @@ async function run() {
     const diagAfter = await httpGetJson('/api/diagnostics');
     const afterTrxOk = ((diagAfter.json.chains || []).find(c => c.label === 'TRX') || {}).ok || 0;
     assert.strictEqual(afterTrxOk, beforeTrxOk, `expected /api/scan-batch not to waste TRX RPCs on Bloom-negative cards (${beforeTrxOk} -> ${afterTrxOk})`);
-    console.log('5 zeroWaste /api/scan-batch     :', true);
+    console.log('6 zeroWaste /api/scan-batch     :', true);
 
     // 6. Verify browser fallback in index.html includes PublicNode/dRPC before TronGrid
     const indexHtml = fs.readFileSync(INDEX_PATH, 'utf8');
@@ -256,7 +295,7 @@ async function run() {
     const drpcIdx = indexHtml.indexOf('https://tron.drpc.org/');
     assert(pubIdx !== -1 && drpcIdx !== -1 && pubIdx < indexHtml.indexOf('https://api.trongrid.io/jsonrpc'),
       'index.html browser fallback must prefer PublicNode/dRPC over TronGrid');
-    console.log('6 browser TRX fallback order    :', true);
+    console.log('7 browser TRX fallback order    :', true);
 
     console.log('ALL PASS');
   } finally {
